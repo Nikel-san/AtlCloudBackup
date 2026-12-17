@@ -56,6 +56,44 @@ class PlaywrightAuthenticationTests(unittest.TestCase):
                         self.atlas._open_backup_page(page, target)
                     self.assertEqual(login.call_count, int(expired))
                     self.assertEqual(page.goto.call_count, 2 if expired else 1)
+                    for call in page.goto.call_args_list:
+                        self.assertEqual(call.kwargs['wait_until'], 'domcontentloaded')
+
+    def test_login_redirect_to_backup_page_does_not_navigate_again(self):
+        target = 'https://tenant.atlassian.net/secure/admin/CloudExport.jspa'
+        page = Mock(url=target)
+        page.goto.side_effect = lambda *args, **kwargs: setattr(
+            page, 'url', 'https://id.atlassian.com/login'
+        )
+        with patch.object(self.atlas, '_login', side_effect=lambda p: setattr(
+            p, 'url', target + '?redirected=true'
+        )), patch.object(self.atlas, '_handle_websudo'):
+            self.atlas._open_backup_page(page, target)
+        page.goto.assert_called_once_with(target, wait_until='domcontentloaded', timeout=300000)
+
+    def test_aborted_navigation_allows_redirect_but_other_errors_propagate(self):
+        target = 'https://tenant.atlassian.net/secure/admin/CloudExport.jspa'
+        for abort_after_login in (False, True):
+            with self.subTest(abort_after_login=abort_after_login):
+                page = Mock(url=target)
+
+                def navigate(*args, **kwargs):
+                    if page.goto.call_count == 1 and abort_after_login:
+                        page.url = 'https://id.atlassian.com/login'
+                        return
+                    page.url = target
+                    raise playwright_backup.PlaywrightError('net::ERR_ABORTED')
+
+                page.goto.side_effect = navigate
+                with patch.object(self.atlas, '_login'), patch.object(self.atlas, '_handle_websudo') as websudo:
+                    self.atlas._open_backup_page(page, target)
+                self.assertEqual(page.goto.call_count, 2 if abort_after_login else 1)
+                websudo.assert_called_once_with(page)
+
+        page = Mock(url=target)
+        page.goto.side_effect = playwright_backup.PlaywrightError('net::ERR_FAILED')
+        with self.assertRaisesRegex(playwright_backup.PlaywrightError, 'ERR_FAILED'):
+            self.atlas._open_backup_page(page, target)
 
     def test_websudo_uses_password_and_rejects_unexpected_host(self):
         page = Mock(url='https://tenant.atlassian.net/secure/admin/WebSudoAuthenticate.jspa')
@@ -98,7 +136,15 @@ class PlaywrightAuthenticationTests(unittest.TestCase):
                 password.wait_for.assert_called_once_with(state='visible', timeout=30000)
                 password.fill.assert_called_once_with('password')
                 self.assertEqual(submit.click.call_count, 2)
-                page.wait_for_load_state.assert_called_once_with('domcontentloaded', timeout=300000)
+                self.assertEqual(page.wait_for_url.call_count, 2)
+                first_wait, final_wait = page.wait_for_url.call_args_list
+                self.assertEqual(first_wait.kwargs['timeout'], 300000)
+                self.assertFalse(first_wait.args[0]('https://id.atlassian.com/login'))
+                self.assertTrue(first_wait.args[0]('https://id.atlassian.com/verify'))
+                self.assertTrue(first_wait.args[0]('https://tenant.atlassian.net/backup'))
+                self.assertEqual(final_wait.kwargs['timeout'], 300000)
+                self.assertFalse(final_wait.args[0]('https://id.atlassian.com/verify'))
+                self.assertTrue(final_wait.args[0]('https://tenant.atlassian.net/backup'))
                 handle_mfa.assert_called_once_with(page)
 
     def test_login_rejects_unexpected_host_before_entering_credentials(self):
@@ -106,6 +152,24 @@ class PlaywrightAuthenticationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'unexpected login host'):
             self.atlas._do_login_flow(page)
         page.locator.assert_not_called()
+
+    def test_login_checks_mfa_after_initial_timeout_and_reports_final_timeout(self):
+        page = Mock(url='https://id.atlassian.com/login')
+        timeout = playwright_backup.PlaywrightTimeoutError('timed out')
+        page.wait_for_url.side_effect = [timeout, timeout]
+        with patch.object(self.atlas, '_handle_mfa') as handle_mfa:
+            with self.assertRaisesRegex(RuntimeError, 'redirect to the tenant timed out'):
+                self.atlas._do_login_flow(page)
+        handle_mfa.assert_called_once_with(page)
+        self.assertEqual(page.wait_for_url.call_count, 2)
+
+    def test_login_does_not_suppress_unexpected_wait_errors(self):
+        page = Mock(url='https://id.atlassian.com/login')
+        page.wait_for_url.side_effect = playwright_backup.PlaywrightError('page closed')
+        with patch.object(self.atlas, '_handle_mfa') as handle_mfa:
+            with self.assertRaisesRegex(playwright_backup.PlaywrightError, 'page closed'):
+                self.atlas._do_login_flow(page)
+        handle_mfa.assert_not_called()
 
     def test_failed_websudo_is_reported(self):
         page = Mock(url='https://tenant.atlassian.net/secure/admin/WebSudoAuthenticate.jspa')

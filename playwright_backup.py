@@ -38,7 +38,9 @@ from urllib.parse import urlsplit
 from backup import Atlassian
 
 try:
-    from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+    from playwright.sync_api import (
+        sync_playwright, Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError,
+    )
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
         "playwright is required for Playwright mode. "
@@ -202,8 +204,25 @@ class PlaywrightAtlassian(Atlassian):
         submit_btn = page.locator('button#login-submit, button[type="submit"]').first
         submit_btn.click()
 
-        page.wait_for_load_state("domcontentloaded", timeout=login_timeout_ms)
+        try:
+            page.wait_for_url(
+                lambda url: not self._is_auth_redirect(url) or any(
+                    indicator in url.lower()
+                    for indicator in ("verify", "mfa", "two-step", "two-factor", "verification")
+                ),
+                timeout=login_timeout_ms,
+            )
+        except PlaywrightTimeoutError:
+            print("-> Warning: login redirect timed out; checking for MFA on the current page")
         self._handle_mfa(page)
+        try:
+            page.wait_for_url(
+                lambda url: urlsplit(url).hostname == self._host_name,
+                timeout=login_timeout_ms,
+            )
+        except PlaywrightTimeoutError as exc:
+            raise RuntimeError("Login failed: redirect to the tenant timed out") from exc
+        print("-> Login completed")
 
     def _check_for_sso(self, page) -> None:
         """Raise an informative error when the browser lands on a third-party SSO page."""
@@ -274,12 +293,21 @@ class PlaywrightAtlassian(Atlassian):
                 )
 
     def _open_backup_page(self, page, backup_page: str) -> None:
-        page.goto(backup_page, wait_until="load", timeout=self._login_timeout * 1_000)
+        def navigate():
+            try:
+                page.goto(backup_page, wait_until="domcontentloaded", timeout=self._login_timeout * 1_000)
+            except PlaywrightError as exc:
+                if "ERR_ABORTED" not in str(exc):
+                    raise
+                print("-> Navigation aborted by a redirect; checking the current page")
+
+        navigate()
         self._check_for_sso(page)
         if self._is_auth_redirect(page.url):
             print("-> Session expired or not authenticated; logging in")
             self._login(page)
-            page.goto(backup_page, wait_until="load", timeout=self._login_timeout * 1_000)
+            if page.url.split("?")[0] != backup_page.split("?")[0]:
+                navigate()
             self._check_for_sso(page)
             if self._is_auth_redirect(page.url):
                 raise RuntimeError("Login failed: the backup page still requires authentication")
