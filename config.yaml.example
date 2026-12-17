@@ -1,0 +1,48 @@
+--- 
+HOST_URL: "something.atlassian.net"
+USER_EMAIL: "email address for the Atlassian account you're using to create the token (user.name@company.com)"
+API_TOKEN: "token ID generated at https://id.atlassian.com/manage/api-tokens"
+INCLUDE_ATTACHMENTS: "include attachments? this will make the backup size bigger - true / false"
+DOWNLOAD_LOCALLY: "download the backup file to backups folder? true / false"
+UNZIP_BACKUP: "unzip the downloaded backup into backups/jira or backups/confluence directory and remove the zip on success? true / false"
+# Optional: shell command to run after a successful backup.
+# The backup location is available as placeholders in the command string
+# and as environment variables injected into the subprocess.
+#
+# Placeholders (substituted in the command string):
+#   {backup_path}     - full path to the zip file (UNZIP_BACKUP: false) or extracted folder (UNZIP_BACKUP: true)
+#   {backup_filename} - filename or folder name only (no directory)
+#   {backup_type}     - "jira" or "confluence"
+#   {backup_dir}      - the backups/ directory
+#
+# Environment variables (always set for external scripts):
+#   BACKUP_PATH, BACKUP_FILENAME, BACKUP_TYPE, BACKUP_DIR
+#
+# Examples:
+# POST_BACKUP_COMMAND: "restic backup {backup_path} && restic forget --keep-last 30 --prune"
+# POST_BACKUP_COMMAND: "rclone copy {backup_path} remote:mybucket/{backup_type}/"
+# POST_BACKUP_COMMAND: "/usr/local/bin/my-upload-script.sh"
+CHECK_EXISTING_BACKUP: false
+USE_PLAYWRIGHT: false
+PLAYWRIGHT_HEADLESS: true
+PLAYWRIGHT_MFA_TIMEOUT: 120
+PLAYWRIGHT_COOKIES_FILE: "playwright_cookies.json"
+UPLOAD_TO_S3:
+    AWS_ENDPOINT_URL: "amazon S3 endpoints https://docs.aws.amazon.com/general/latest/gr/s3.html"
+    AWS_REGION: "amazon S3 region"
+    S3_BUCKET: "S3 bucket name (empty value will skip this step)"
+    S3_DIR: "S3 directory for upload (example Atlassian/)"
+    AWS_ACCESS_KEY: "not mandatory if already set on the machine with AWS CLI"
+    AWS_SECRET_KEY: "not mandatory if already set on the machine with AWS CLI"
+    AWS_IS_SECURE: True
+UPLOAD_TO_GCP:
+    GCP_PROJECT_ID: "GCP project ID"
+    GCS_BUCKET: "GCS bucket name (empty value will skip this step)"
+    GCS_DIR: "GCS directory for upload (example Atlassian/)"
+    GCP_SERVICE_ACCOUNT_KEY: "path to service account key file (optional if using default credentials)"
+UPLOAD_TO_AZURE:
+    AZURE_ACCOUNT_NAME: "Azure storage account name"
+    AZURE_CONTAINER: "Azure container name (empty value will skip this step)"
+    AZURE_DIR: "Azure directory for upload (example Atlassian/)"
+    AZURE_CONNECTION_STRING: "Azure storage connection string (optional if using account key)"
+    AZURE_ACCOUNT_KEY: "Azure storage account key (optional if using connection string)"
