@@ -17,22 +17,23 @@ same public methods:
     atlass = PlaywrightAtlassian(config)
     url = atlass.create_jira_backup()
 
-The class reads three extra keys from *config*:
+The class reads these additional keys from *config*:
 
 * ``PLAYWRIGHT_HEADLESS`` (bool, default ``True``) – run browser headless.
 * ``PLAYWRIGHT_MFA_TIMEOUT`` (int, default ``120``) – seconds to wait for
   manual MFA completion when running in headed mode.
 * ``PLAYWRIGHT_LOGIN_TIMEOUT`` (int, default ``300``) – seconds to wait for
   each navigation step during login (page load, network idle, etc.).
-* ``PLAYWRIGHT_COOKIES_FILE`` (str, default ``"playwright_cookies.json"``) –
-  path to a JSON file where browser session cookies are persisted between runs.
-  Set to an empty string ``""`` to disable cookie persistence.
+* ``USER_PASSWORD`` – password of the dedicated Atlassian service account.
+* ``BROWSER_PROFILES_DIR`` – directory containing persistent tenant profiles.
+* ``TENANT`` – optional profile name, defaulting to the configured host name.
+* ``TOTP_SECRET`` – optional authenticator secret for automated two-step login.
 """
 
-import json
 import time
 import os
-import requests
+import re
+from urllib.parse import urlsplit
 
 from backup import Atlassian
 
@@ -96,17 +97,32 @@ class PlaywrightAtlassian(Atlassian):
     """
 
     def __init__(self, config):
+        for key in ("HOST_URL", "USER_EMAIL", "USER_PASSWORD", "API_TOKEN"):
+            if not isinstance(config.get(key), str) or not config[key].strip():
+                raise ValueError(f"{key} must be configured for Playwright mode")
         super().__init__(config)
         self._headless: bool = config.get("PLAYWRIGHT_HEADLESS", True)
         self._mfa_timeout: int = int(config.get("PLAYWRIGHT_MFA_TIMEOUT", 120))
         self._login_timeout: int = int(config.get("PLAYWRIGHT_LOGIN_TIMEOUT", 300))
-        # _cookies will be populated after login and reused for HTTP downloads
-        self._cookies: list = []
-        # Path for persisted session cookies; empty string disables persistence
-        _default_cookies_file = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "playwright_cookies.json"
+        host = urlsplit("//" + config["HOST_URL"])
+        if not host.hostname or host.path or host.username or host.password:
+            raise ValueError("HOST_URL must contain a host name, not a URL or path")
+        self._host_name = host.hostname
+        tenant = config.get("TENANT") or self._host_name
+        if not isinstance(tenant, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tenant) or tenant.endswith("."):
+            raise ValueError("TENANT must be a single safe directory name")
+        if tenant.split(".")[0].upper() in (
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5",
+            "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4",
+            "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ):
+            raise ValueError("TENANT is a reserved directory name")
+        profiles_dir = config.get("BROWSER_PROFILES_DIR") or "browser_profiles"
+        if not isinstance(profiles_dir, str):
+            raise ValueError("BROWSER_PROFILES_DIR must be a directory path")
+        self._profile_dir = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), profiles_dir, tenant
         )
-        self._cookies_file: str = config.get("PLAYWRIGHT_COOKIES_FILE", _default_cookies_file)
 
     # ------------------------------------------------------------------
     # Public API (mirroring Atlassian)
@@ -115,65 +131,43 @@ class PlaywrightAtlassian(Atlassian):
     def create_jira_backup(self) -> str:
         """Trigger a Jira backup via the web UI and return the download URL."""
         with sync_playwright() as pw:
-            browser, page = self._launch(pw)
+            context, page = self._launch(pw)
             try:
-                self._login(page)
-                return self._do_jira_backup(page)
+                url = self._do_jira_backup(page)
+                self._inject_cookies_into_session(context)
+                return url
             finally:
-                self._save_cookies(page)
-                browser.close()
+                context.close()
 
     def create_confluence_backup(self) -> str:
         """Trigger a Confluence backup via the web UI and return the download URL."""
         with sync_playwright() as pw:
-            browser, page = self._launch(pw)
+            context, page = self._launch(pw)
             try:
-                self._login(page)
-                return self._do_confluence_backup(page)
+                url = self._do_confluence_backup(page)
+                self._inject_cookies_into_session(context)
+                return url
             finally:
-                self._save_cookies(page)
-                browser.close()
-
-    def download_file(self, url: str, local_filename: str, max_retries: int = 5) -> str:
-        """Download *url* locally, reusing the authenticated browser session cookies."""
-        self._inject_cookies_into_session()
-        return super().download_file(url, local_filename, max_retries)
+                context.close()
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
     def _launch(self, pw):
-        """Launch Chromium and return *(browser, page)*, restoring saved cookies if available."""
-        browser = pw.chromium.launch(headless=self._headless)
-        context = browser.new_context()
-        if self._cookies_file and os.path.exists(self._cookies_file):
-            try:
-                with open(self._cookies_file, "r") as fh:
-                    saved_cookies = json.load(fh)
-                context.add_cookies(saved_cookies)
-                print(f"-> Loaded saved session cookies from {self._cookies_file}")
-            except Exception as exc:
-                print(f"-> Could not load saved cookies ({exc}); will log in fresh")
-        page = context.new_page()
-        return browser, page
+        """Launch a persistent Chromium context for this tenant."""
+        context = pw.chromium.launch_persistent_context(
+            user_data_dir=self._profile_dir, headless=self._headless
+        )
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+        except Exception:
+            context.close()
+            raise
+        return context, page
 
     def _login(self, page) -> None:
-        """Authenticate against Atlassian Cloud using email + API token / password.
-
-        When a saved cookies file is present the login flow is skipped entirely
-        (wizard-once mode): the cookies are already loaded by :meth:`_launch`
-        and the backup methods navigate directly to the backup page.  If the
-        saved session has expired those methods detect the auth redirect and
-        call :meth:`_do_login_flow` themselves before retrying.
-
-        On the very first run (no cookies file) a full interactive login is
-        performed and the resulting cookies are persisted for future runs.
-        """
-        if self._cookies_file and os.path.exists(self._cookies_file):
-            print("-> Saved cookies found, skipping login and navigating directly to backup page")
-            return
-
+        """Authenticate when the persistent session has expired."""
         self._do_login_flow(page)
 
     def _do_login_flow(self, page) -> None:
@@ -186,6 +180,7 @@ class PlaywrightAtlassian(Atlassian):
 
         # ---- Check for SSO redirect before we try anything ----
         self._check_for_sso(page)
+        self._check_login_origin(page)
 
         # ---- Email field ----
         try:
@@ -206,15 +201,16 @@ class PlaywrightAtlassian(Atlassian):
 
         # ---- After "Continue", check again for SSO ----
         self._check_for_sso(page)
+        self._check_login_origin(page)
 
-        # ---- Password / API token field ----
+        # ---- Password field ----
         try:
             password_field = page.get_by_label("Password", exact=False)
             password_field.wait_for(state="visible", timeout=15_000)
-            password_field.fill(self.config["API_TOKEN"])
+            password_field.fill(self.config["USER_PASSWORD"])
         except PlaywrightTimeoutError:
             password_field = page.locator('input[type="password"]').first
-            password_field.fill(self.config["API_TOKEN"])
+            password_field.fill(self.config["USER_PASSWORD"])
 
         # ---- Submit ----
         try:
@@ -250,21 +246,48 @@ class PlaywrightAtlassian(Atlassian):
                 f"your Atlassian account to allow API-token authentication."
             )
 
+    def _check_login_origin(self, page) -> None:
+        current_url = urlsplit(page.url)
+        if current_url.scheme != "https" or current_url.hostname not in (self._host_name, "id.atlassian.com"):
+            raise RuntimeError("Refusing to enter credentials on an unexpected login host")
+
     def _handle_mfa(self, page) -> None:
-        """Detect an MFA prompt and either wait (headed) or raise (headless)."""
+        """Handle authenticator codes automatically or allow manual headed MFA."""
         # Heuristic: if we are still on a login / verification page after auth
         mfa_indicators = ["verify", "mfa", "two-step", "two-factor", "verification"]
-        if any(indicator in page.url.lower() for indicator in mfa_indicators):
+        code_field = page.locator(
+            'input[autocomplete="one-time-code"], input[name="code"], '
+            'input[name="verificationCode"], input[name="otp"], input#code'
+        ).first
+        if any(indicator in page.url.lower() for indicator in mfa_indicators) or code_field.is_visible():
+            secret = self.config.get("TOTP_SECRET")
+            if secret:
+                self._check_login_origin(page)
+                try:
+                    import pyotp
+                except ImportError as exc:
+                    raise RuntimeError("TOTP_SECRET requires pyotp; install requirements.txt") from exc
+                try:
+                    code_field.wait_for(state="visible", timeout=self._login_timeout * 1_000)
+                    code = pyotp.TOTP(secret).now()
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("TOTP_SECRET is not a valid authenticator secret") from exc
+                code_field.fill(code)
+                page.get_by_role("button", name=re.compile(r"verify|continue|log in|submit", re.I)).click()
+                try:
+                    code_field.wait_for(state="hidden", timeout=self._login_timeout * 1_000)
+                except PlaywrightTimeoutError as exc:
+                    raise RuntimeError("Two-step verification failed or timed out") from exc
+                return
             if not self._headless:
                 print(
                     f"-> MFA / two-step verification detected.\n"
                     f"   Complete it in the browser window within {self._mfa_timeout} seconds."
                 )
                 deadline = time.time() + self._mfa_timeout
-                host = self.config["HOST_URL"]
                 login_timeout_ms = self._login_timeout * 1_000
                 while time.time() < deadline:
-                    if host in page.url and not any(i in page.url.lower() for i in mfa_indicators):
+                    if urlsplit(page.url).hostname == self._host_name and not any(i in page.url.lower() for i in mfa_indicators):
                         print("-> MFA completed, continuing.")
                         try:
                             page.wait_for_load_state("networkidle", timeout=login_timeout_ms)
@@ -281,6 +304,43 @@ class PlaywrightAtlassian(Atlassian):
                     "headless mode.  Set PLAYWRIGHT_HEADLESS: false in config.yaml and retry."
                 )
 
+    def _open_backup_page(self, page, backup_page: str) -> None:
+        page.goto(backup_page, wait_until="load", timeout=self._login_timeout * 1_000)
+        self._check_for_sso(page)
+        if self._is_auth_redirect(page.url):
+            print("-> Session expired or not authenticated; logging in")
+            self._login(page)
+            page.goto(backup_page, wait_until="load", timeout=self._login_timeout * 1_000)
+            self._check_for_sso(page)
+            if self._is_auth_redirect(page.url):
+                raise RuntimeError("Login failed: the backup page still requires authentication")
+        current_url = urlsplit(page.url)
+        if current_url.scheme != "https" or current_url.hostname != self._host_name:
+            raise RuntimeError("Backup page redirected to an unexpected host")
+        self._handle_websudo(page)
+
+    def _handle_websudo(self, page) -> None:
+        password = page.locator('input[type="password"]:visible').first
+        if not password.is_visible():
+            return
+        current_url = urlsplit(page.url)
+        if current_url.scheme != "https" or current_url.hostname != self._host_name:
+            raise RuntimeError("Refusing to enter the WebSudo password on an unexpected host")
+        print("-> Completing WebSudo authentication")
+        password.fill(self.config["USER_PASSWORD"])
+        form = password.locator("xpath=ancestor::form").first
+        form.locator('button[type="submit"], input[type="submit"], button:not([type])').first.click()
+        try:
+            password.wait_for(state="hidden", timeout=self._login_timeout * 1_000)
+        except PlaywrightTimeoutError as exc:
+            raise RuntimeError("WebSudo authentication failed or timed out") from exc
+        page.wait_for_load_state("load", timeout=self._login_timeout * 1_000)
+        if self._is_auth_redirect(page.url):
+            raise RuntimeError("WebSudo authentication redirected to login")
+        current_url = urlsplit(page.url)
+        if current_url.scheme != "https" or current_url.hostname != self._host_name:
+            raise RuntimeError("WebSudo redirected to an unexpected host")
+
     def _is_auth_redirect(self, url: str) -> bool:
         """Return True when *url* indicates an authentication redirect."""
         url_lower = url.lower()
@@ -292,17 +352,7 @@ class PlaywrightAtlassian(Atlassian):
         host = self.config["HOST_URL"]
         backup_page = f"https://{host}/secure/admin/CloudExport.jspa"
         print(f"-> Navigating to Jira Cloud Export page: {backup_page}")
-        try:
-            page.goto(backup_page, wait_until="load", timeout=self._login_timeout * 1_000)
-        except PlaywrightTimeoutError:
-            print("-> Warning: backup page timed out waiting for load; continuing")
-
-        # If we were redirected to a login page (e.g. saved cookies expired),
-        # perform a fresh login and navigate to the backup page again.
-        if self._is_auth_redirect(page.url):
-            print("-> Session expired or not authenticated – logging in fresh")
-            self._do_login_flow(page)
-            page.goto(backup_page, wait_until="load", timeout=self._login_timeout * 1_000)
+        self._open_backup_page(page, backup_page)
 
         # ---- Wait for the page JS to finish rendering ----
         # The Jira export page renders the previous backup download link via
@@ -422,17 +472,7 @@ class PlaywrightAtlassian(Atlassian):
         host = self.config["HOST_URL"]
         backup_page = f"https://{host}/wiki/plugins/servlet/ondemandbackupmanager/admin"
         print(f"-> Navigating to Confluence backup page: {backup_page}")
-        try:
-            page.goto(backup_page, wait_until="load", timeout=self._login_timeout * 1_000)
-        except PlaywrightTimeoutError:
-            print("-> Warning: backup page timed out waiting for load; continuing")
-
-        # If we were redirected to a login page (e.g. saved cookies expired),
-        # perform a fresh login and navigate to the backup page again.
-        if self._is_auth_redirect(page.url):
-            print("-> Session expired or not authenticated – logging in fresh")
-            self._do_login_flow(page)
-            page.goto(backup_page, wait_until="load", timeout=self._login_timeout * 1_000)
+        self._open_backup_page(page, backup_page)
 
         # ---- Attachments checkbox ----
         # Confluence Cloud uses "cbAttachments2" as the checkbox name on the
@@ -591,29 +631,16 @@ class PlaywrightAtlassian(Atlassian):
             print(f"-> Rate limit message from site:\n{message}")
             raise RuntimeError(message)
 
-    def _save_cookies(self, page) -> None:
-        """Persist browser cookies to memory and optionally to disk for session reuse."""
-        try:
-            self._cookies = page.context.cookies()
-        except Exception:
-            self._cookies = []
-            return
-
-        if not self._cookies_file:
-            return
-
-        try:
-            with open(self._cookies_file, "w") as fh:
-                json.dump(self._cookies, fh)
-            print(f"-> Session cookies saved to {self._cookies_file}")
-        except Exception as exc:
-            print(f"-> Warning: could not save session cookies ({exc})")
-
-    def _inject_cookies_into_session(self) -> None:
+    def _inject_cookies_into_session(self, context) -> None:
         """Transfer cookies from the browser context into the requests.Session."""
-        for cookie in self._cookies:
+        self.session.cookies.clear()
+        for cookie in context.cookies():
             self.session.cookies.set(
                 cookie["name"],
                 cookie["value"],
                 domain=cookie.get("domain", ""),
+                path=cookie.get("path", "/"),
+                secure=cookie.get("secure", False),
+                expires=int(cookie["expires"]) if cookie.get("expires", -1) > 0 else None,
             )
+        self.session.auth = None

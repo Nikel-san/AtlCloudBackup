@@ -30,6 +30,7 @@ backups/*
 wizard.pyc
 __pycache__/
 playwright_cookies.json
+browser_profiles/
 *.log
 logs/*.log
 config.yaml

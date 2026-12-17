@@ -3,6 +3,21 @@
 
 **Note:** This is a local copy with enhanced credit-efficiency rules. See the original Confluence page for the source version.
 
+## Playwright backup setup
+
+Configure `HOST_URL`, `USER_EMAIL`, `API_TOKEN`, and the dedicated service account's
+`USER_PASSWORD` in the private configuration file. Enable `USE_PLAYWRIGHT` and
+optionally set `TOTP_SECRET` for authenticator-code login; otherwise complete MFA
+in headed mode. WebSudo password prompts on Jira and Confluence export pages are
+handled with `USER_PASSWORD`.
+
+Profiles are stored in `browser_profiles/<hostname>` by default. Set
+`BROWSER_PROFILES_DIR` to change the base directory (relative to the script),
+or `TENANT` to override the profile name. Protect these files as credentials,
+exclude custom locations from Git and Docker builds, and persist the directory
+in container deployments. Do not share a profile between concurrent browser
+processes. Legacy cookie JSON files are not imported.
+
 ## Core Principles
 1. Never assume anything, always check; in doubt - ask.
 2. **Never deviate from the General Procedure.**

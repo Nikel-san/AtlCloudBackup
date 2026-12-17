@@ -26,7 +26,12 @@ CHECK_EXISTING_BACKUP: false
 USE_PLAYWRIGHT: false
 PLAYWRIGHT_HEADLESS: true
 PLAYWRIGHT_MFA_TIMEOUT: 120
-PLAYWRIGHT_COOKIES_FILE: "playwright_cookies.json"
+# Dedicated Atlassian service account password (not the API token).
+USER_PASSWORD: ""
+# Relative paths are resolved against the script directory.
+BROWSER_PROFILES_DIR: "browser_profiles"
+# TENANT: "optional-profile-name"  # defaults to the full HOST_URL hostname
+# TOTP_SECRET: "base32-authenticator-secret"
 UPLOAD_TO_S3:
     AWS_ENDPOINT_URL: "amazon S3 endpoints https://docs.aws.amazon.com/general/latest/gr/s3.html"
     AWS_REGION: "amazon S3 region"

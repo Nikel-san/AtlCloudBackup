@@ -9,6 +9,7 @@ __pycache__/
 *.pyd
 config.yaml
 playwright_cookies.json
+browser_profiles/
 *.egg-info/
 dist/
 build/

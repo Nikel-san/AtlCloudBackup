@@ -487,20 +487,6 @@ def handle_completed_backup(atlas, config, backup_url, backup_type):
 
     backup_handled = False
 
-    # Load Playwright cookies into requests session
-    cookie_file = r"C:\AtlassianCloudBackup\jira-backup-py-master\playwright_cookies.json"
-    with open(cookie_file, "r") as f:
-        playwright_cookies = json.load(f)
-    for cookie in playwright_cookies:
-        atlas.session.cookies.set(
-            cookie["name"],
-            cookie["value"],
-            domain=cookie.get("domain", "").lstrip("."),
-            path=cookie.get("path", "/"),
-        )
-
-    atlas.session.auth = None
-
     if is_enabled(config.get('DOWNLOAD_LOCALLY')):
         atlas.download_file(backup_url, file_name)
         backup_handled = True

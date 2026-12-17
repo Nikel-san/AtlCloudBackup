@@ -7,6 +7,115 @@ from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 
 import backup
+import playwright_backup
+
+
+class PlaywrightAuthenticationTests(unittest.TestCase):
+    def setUp(self):
+        self.config = {
+            'HOST_URL': 'tenant.atlassian.net',
+            'USER_EMAIL': 'service@example.com',
+            'USER_PASSWORD': 'password',
+            'API_TOKEN': 'api-token',
+            'INCLUDE_ATTACHMENTS': False,
+        }
+        self.atlas = playwright_backup.PlaywrightAtlassian(self.config)
+
+    def test_persistent_profiles_are_separate_and_reject_unsafe_tenant(self):
+        other = playwright_backup.PlaywrightAtlassian(
+            dict(self.config, HOST_URL='other.atlassian.net')
+        )
+        self.assertNotEqual(self.atlas._profile_dir, other._profile_dir)
+        self.assertEqual(os.path.basename(self.atlas._profile_dir), 'tenant.atlassian.net')
+        with self.assertRaises(ValueError):
+            playwright_backup.PlaywrightAtlassian(dict(self.config, TENANT='../other'))
+        pw = Mock()
+        context = pw.chromium.launch_persistent_context.return_value
+        page = Mock()
+        context.pages = [page]
+        self.assertEqual(self.atlas._launch(pw), (context, page))
+        pw.chromium.launch_persistent_context.assert_called_once_with(
+            user_data_dir=self.atlas._profile_dir, headless=True
+        )
+
+    def test_existing_session_and_expired_session_open_both_backup_pages(self):
+        for path in ('/secure/admin/CloudExport.jspa',
+                     '/wiki/plugins/servlet/ondemandbackupmanager/admin'):
+            for expired in (False, True):
+                with self.subTest(path=path, expired=expired):
+                    page = Mock()
+                    target = 'https://tenant.atlassian.net' + path
+                    page.url = target
+                    page.locator.return_value.first.is_visible.return_value = False
+                    if expired:
+                        def navigate(*args, **kwargs):
+                            page.url = ('https://id.atlassian.com/login'
+                                        if page.goto.call_count == 1 else target)
+                        page.goto.side_effect = navigate
+                    with patch.object(self.atlas, '_login') as login:
+                        self.atlas._open_backup_page(page, target)
+                    self.assertEqual(login.call_count, int(expired))
+                    self.assertEqual(page.goto.call_count, 2 if expired else 1)
+
+    def test_websudo_uses_password_and_rejects_unexpected_host(self):
+        page = Mock(url='https://tenant.atlassian.net/secure/admin/WebSudoAuthenticate.jspa')
+        password = page.locator.return_value.first
+        password.is_visible.return_value = True
+        self.atlas._handle_websudo(page)
+        password.fill.assert_called_once_with('password')
+        password.wait_for.assert_called_once_with(state='hidden', timeout=300000)
+        page.url = 'https://attacker.invalid/verify'
+        password.fill.reset_mock()
+        with self.assertRaises(RuntimeError):
+            self.atlas._handle_websudo(page)
+        password.fill.assert_not_called()
+
+    def test_login_uses_service_password_not_api_token(self):
+        page = Mock(url='https://id.atlassian.com/login')
+        email, password = Mock(), Mock()
+        page.get_by_label.side_effect = [email, password]
+        with patch.object(self.atlas, '_handle_mfa'):
+            self.atlas._do_login_flow(page)
+        email.fill.assert_called_once_with('service@example.com')
+        password.fill.assert_called_once_with('password')
+
+    def test_failed_websudo_is_reported(self):
+        page = Mock(url='https://tenant.atlassian.net/secure/admin/WebSudoAuthenticate.jspa')
+        password = page.locator.return_value.first
+        password.is_visible.return_value = True
+        password.wait_for.side_effect = playwright_backup.PlaywrightTimeoutError('timed out')
+        with self.assertRaisesRegex(RuntimeError, 'WebSudo authentication failed'):
+            self.atlas._handle_websudo(page)
+
+    def test_totp_is_submitted_and_missing_totp_fails_headless(self):
+        page = Mock(url='https://id.atlassian.com/verify')
+        code = page.locator.return_value.first
+        code.is_visible.return_value = True
+        with self.assertRaises(RuntimeError):
+            self.atlas._handle_mfa(page)
+        self.atlas.config['TOTP_SECRET'] = 'JBSWY3DPEHPK3PXP'
+        with patch('pyotp.TOTP') as totp:
+            totp.return_value.now.return_value = '123456'
+            self.atlas._handle_mfa(page)
+        code.fill.assert_called_once_with('123456')
+        code.wait_for.assert_any_call(state='hidden', timeout=300000)
+
+    def test_browser_cookies_are_available_for_downloads_and_uploads(self):
+        context = Mock()
+        context.cookies.return_value = [{
+            'name': 'session', 'value': 'value', 'domain': '.tenant.atlassian.net',
+            'path': '/wiki', 'secure': True, 'expires': -1,
+        }]
+        self.atlas._inject_cookies_into_session(context)
+        cookie = next(iter(self.atlas.session.cookies))
+        self.assertEqual((cookie.name, cookie.domain, cookie.path),
+                         ('session', '.tenant.atlassian.net', '/wiki'))
+        self.assertTrue(cookie.secure)
+        self.assertIsNone(self.atlas.session.auth)
+
+    def test_playwright_requires_service_password(self):
+        with self.assertRaisesRegex(ValueError, 'USER_PASSWORD'):
+            playwright_backup.PlaywrightAtlassian(dict(self.config, USER_PASSWORD=''))
 
 
 class HandleCompletedBackupTests(unittest.TestCase):

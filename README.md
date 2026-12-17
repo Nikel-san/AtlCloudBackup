@@ -124,14 +124,37 @@ USE_PLAYWRIGHT: true
 PLAYWRIGHT_HEADLESS: true          # false lets you watch the browser / complete MFA manually
 PLAYWRIGHT_MFA_TIMEOUT: 120        # seconds to wait for manual MFA when headless=false
 PLAYWRIGHT_LOGIN_TIMEOUT: 300      # seconds to wait for each login page navigation step (default 5 min)
+USER_PASSWORD: "service-account-password"
+BROWSER_PROFILES_DIR: "browser_profiles"
+# TENANT: "optional-profile-name"
+# TOTP_SECRET: "base32-authenticator-secret"
 ```
+
+Use a dedicated Atlassian service account with permission to export the chosen
+product. `USER_EMAIL` and `USER_PASSWORD` are used for browser login and WebSudo;
+`API_TOKEN` is still needed for REST API operations. If the account uses an
+authenticator app, set `TOTP_SECRET` to its Base32 secret to generate codes
+automatically. Otherwise, use headed mode to complete MFA manually.
+
+Chromium stores its persistent profile under `browser_profiles/<hostname>` by
+default; `TENANT` overrides the directory name. Relative `BROWSER_PROFILES_DIR`
+paths are resolved against the script directory. Use a distinct profile for
+each tenant and account, and do not run two browsers against the same profile
+concurrently. Existing `PLAYWRIGHT_COOKIES_FILE` files are no longer imported;
+the first run creates a fresh profile and signs in again.
+
+The profile contains active session tokens. Protect it, the password and TOTP
+secret with restrictive filesystem permissions; never commit them. Custom profile
+locations must also be excluded from Git and Docker build contexts. WebSudo
+password challenges on Jira and Confluence backup pages are handled automatically.
+Interactive challenges, CAPTCHA, and third-party SSO may still require intervention.
 
 **Limitations:**
 
 | Limitation | Notes |
 |---|---|
 | Third-party SSO (Okta, Azure AD, etc.) | Not supported — use REST API mode or configure an Atlassian API-token bypass |
-| MFA / two-step verification | Use `PLAYWRIGHT_HEADLESS: false` and complete MFA in the browser window |
+| MFA / two-step verification | Set `TOTP_SECRET` for authenticator codes, or use `PLAYWRIGHT_HEADLESS: false` to complete MFA manually |
 | Headless Linux / CI | Run `playwright install --with-deps chromium` to install OS-level dependencies |
 | Atlassian UI changes | Selectors use ARIA roles/labels for stability, but may need updates if Atlassian redesigns admin pages |
 
@@ -191,8 +214,14 @@ Chromium and its OS dependencies are pre-installed in the image. Enable Playwrig
 ```bash
 docker run --rm \
   -v /path/to/config.yaml:/backup/config.yaml:ro \
+  -v /path/to/private/browser_profiles:/backup/browser_profiles \
   jira-backup-py -j --playwright
 ```
+
+The mounted profile directory must be writable by the container's `appuser`
+(UID 1000). Without a persistent mount, the browser profile is lost when the
+container is removed. If `BROWSER_PROFILES_DIR` points elsewhere, mount that path
+instead. Docker Compose likewise needs a profile volume for persistent sessions.
 
 ### Docker Compose
 
