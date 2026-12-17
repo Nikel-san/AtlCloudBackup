@@ -70,14 +70,42 @@ class PlaywrightAuthenticationTests(unittest.TestCase):
             self.atlas._handle_websudo(page)
         password.fill.assert_not_called()
 
-    def test_login_uses_service_password_not_api_token(self):
-        page = Mock(url='https://id.atlassian.com/login')
-        email, password = Mock(), Mock()
-        page.get_by_label.side_effect = [email, password]
-        with patch.object(self.atlas, '_handle_mfa'):
+    def test_login_uses_direct_selectors_and_service_password(self):
+        for already_on_login in (True, False):
+            with self.subTest(already_on_login=already_on_login):
+                page = Mock(url=(
+                    'https://id.atlassian.com/login' if already_on_login
+                    else 'https://tenant.atlassian.net/'
+                ))
+                email, password, submit = Mock(), Mock(), Mock()
+                locators = {
+                    'input#username, input[name="username"], input[type="email"]': email,
+                    'input#password, input[name="password"], input[type="password"]': password,
+                    'button#login-submit, button[type="submit"]': submit,
+                }
+                page.locator.side_effect = lambda selector: Mock(first=locators[selector])
+                with patch.object(self.atlas, '_handle_mfa') as handle_mfa:
+                    self.atlas._do_login_flow(page)
+                if already_on_login:
+                    page.goto.assert_not_called()
+                else:
+                    page.goto.assert_called_once_with(
+                        'https://tenant.atlassian.net/login',
+                        wait_until='domcontentloaded', timeout=300000,
+                    )
+                email.wait_for.assert_called_once_with(state='visible', timeout=30000)
+                email.fill.assert_called_once_with('service@example.com')
+                password.wait_for.assert_called_once_with(state='visible', timeout=30000)
+                password.fill.assert_called_once_with('password')
+                self.assertEqual(submit.click.call_count, 2)
+                page.wait_for_load_state.assert_called_once_with('domcontentloaded', timeout=300000)
+                handle_mfa.assert_called_once_with(page)
+
+    def test_login_rejects_unexpected_host_before_entering_credentials(self):
+        page = Mock(url='https://attacker.invalid/login')
+        with self.assertRaisesRegex(RuntimeError, 'unexpected login host'):
             self.atlas._do_login_flow(page)
-        email.fill.assert_called_once_with('service@example.com')
-        password.fill.assert_called_once_with('password')
+        page.locator.assert_not_called()
 
     def test_failed_websudo_is_reported(self):
         page = Mock(url='https://tenant.atlassian.net/secure/admin/WebSudoAuthenticate.jspa')

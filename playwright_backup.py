@@ -172,69 +172,38 @@ class PlaywrightAtlassian(Atlassian):
 
     def _do_login_flow(self, page) -> None:
         """Perform the actual login sequence: email → password → MFA."""
-        host = self.config["HOST_URL"]
-        login_url = f"https://{host}/login"
-        print(f"-> Navigating to login page: {login_url}")
+        user_email = self.config["USER_EMAIL"]
+        user_password = self.config["USER_PASSWORD"]
         login_timeout_ms = self._login_timeout * 1_000
-        page.goto(login_url, wait_until="networkidle", timeout=login_timeout_ms)
+        print(f"-> Authenticating as {user_email}...")
+        if not self._is_auth_redirect(page.url):
+            host = self.config["HOST_URL"]
+            login_url = f"https://{host}/login"
+            print(f"-> Navigating to login page: {login_url}")
+            page.goto(login_url, wait_until="domcontentloaded", timeout=login_timeout_ms)
 
-        # ---- Check for SSO redirect before we try anything ----
         self._check_for_sso(page)
         self._check_login_origin(page)
 
-        # ---- Email field ----
-        try:
-            email_field = page.get_by_label("Email", exact=False)
-            email_field.wait_for(state="visible", timeout=15_000)
-            email_field.fill(self.config["USER_EMAIL"])
-        except PlaywrightTimeoutError:
-            # Some Atlassian tenants present a single combined form
-            email_field = page.locator('input[type="email"], input[name="username"]').first
-            email_field.fill(self.config["USER_EMAIL"])
+        # ---- Email step ----
+        email_input = page.locator('input#username, input[name="username"], input[type="email"]').first
+        email_input.wait_for(state="visible", timeout=30_000)
+        email_input.fill(user_email)
+        submit_btn = page.locator('button#login-submit, button[type="submit"]').first
+        submit_btn.click()
 
-        # ---- "Continue" / "Next" button ----
-        try:
-            page.get_by_role("button", name="Continue").click()
-        except PlaywrightTimeoutError:
-            page.get_by_role("button", name="Next").click()
-        page.wait_for_load_state("networkidle", timeout=login_timeout_ms)
-
-        # ---- After "Continue", check again for SSO ----
         self._check_for_sso(page)
         self._check_login_origin(page)
 
-        # ---- Password field ----
-        try:
-            password_field = page.get_by_label("Password", exact=False)
-            password_field.wait_for(state="visible", timeout=15_000)
-            password_field.fill(self.config["USER_PASSWORD"])
-        except PlaywrightTimeoutError:
-            password_field = page.locator('input[type="password"]').first
-            password_field.fill(self.config["USER_PASSWORD"])
+        # ---- Password step ----
+        password_input = page.locator('input#password, input[name="password"], input[type="password"]').first
+        password_input.wait_for(state="visible", timeout=30_000)
+        password_input.fill(user_password)
+        submit_btn = page.locator('button#login-submit, button[type="submit"]').first
+        submit_btn.click()
 
-        # ---- Submit ----
-        try:
-            page.get_by_role("button", name="Log in").click()
-        except PlaywrightTimeoutError:
-            page.get_by_role("button", name="Sign in").click()
-
-        # Wait for any post-login redirect to settle before MFA check.
-        # A timeout here is non-fatal: _handle_mfa polls the URL itself.
-        try:
-            page.wait_for_load_state("networkidle", timeout=login_timeout_ms)
-        except PlaywrightTimeoutError:
-            print("-> Warning: page did not reach networkidle after login submit; continuing")
-
-        # ---- MFA detection ----
+        page.wait_for_load_state("domcontentloaded", timeout=login_timeout_ms)
         self._handle_mfa(page)
-
-        # Ensure the post-login / post-MFA page is fully loaded before continuing
-        try:
-            page.wait_for_load_state("networkidle", timeout=login_timeout_ms)
-        except PlaywrightTimeoutError:
-            print("-> Warning: page did not reach networkidle after MFA/login; continuing")
-
-        print("-> Login completed")
 
     def _check_for_sso(self, page) -> None:
         """Raise an informative error when the browser lands on a third-party SSO page."""
