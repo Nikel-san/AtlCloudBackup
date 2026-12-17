@@ -3,5 +3,5 @@ google-cloud-storage==2.18.0
 azure-storage-blob==12.22.0
 PyYAML==6.0.2
 Requests==2.32.3
-playwright>=1.49.1
+playwright>=1.66.0
 pyotp>=2.9.0,<3
