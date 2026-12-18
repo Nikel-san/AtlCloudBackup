@@ -209,59 +209,111 @@ class PlaywrightAuthenticationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'USER_PASSWORD'):
             playwright_backup.PlaywrightAtlassian(dict(self.config, USER_PASSWORD=''))
 
-    def test_jira_backup_clicks_exact_cloud_label_or_visible_fallback(self):
-        for use_fallback in (False, True):
-            with self.subTest(use_fallback=use_fallback):
-                page = Mock()
-                download = Mock()
-                download.is_visible.return_value = False
-                download.get_attribute.return_value = '/plugins/servlet/export/download'
-                fallback = Mock()
-                page.locator.side_effect = lambda selector: Mock(
-                    first=download if selector.startswith('a[') else fallback
-                )
-                page.get_by_label.return_value.is_visible.return_value = False
-                if use_fallback:
-                    page.get_by_role.return_value.click.side_effect = (
-                        playwright_backup.PlaywrightTimeoutError('timed out')
+    def test_disabled_backup_button_waits_or_returns_existing_link(self):
+        for product in ('jira', 'confluence'):
+            for outcome in ('enabled', 'existing', 'missing'):
+                with self.subTest(product=product, outcome=outcome):
+                    page = Mock()
+                    link = Mock()
+                    link.is_visible.side_effect = [False, outcome != 'missing']
+                    link.get_attribute.return_value = (
+                        '/plugins/servlet/export/download' if product == 'jira'
+                        else '/wiki/download/new.zip'
                     )
-
-                with patch.object(self.atlas, '_open_backup_page'), \
-                        patch.object(self.atlas, '_check_backup_rate_limit'), \
-                        patch('playwright_backup.time.sleep'):
-                    self.atlas._do_jira_backup(page)
-
-                first_call = page.get_by_role.call_args_list[0]
-                self.assertEqual(first_call.args, ('button',))
-                self.assertEqual(first_call.kwargs, {
-                    'name': 'Create backup for cloud', 'exact': True,
-                })
-                if use_fallback:
-                    self.assertEqual(
-                        [call.kwargs['name'] for call in page.get_by_role.call_args_list],
-                        ['Create backup for cloud', 'Backup', 'Start backup', 'Export', 'Submit'],
+                    button = page.get_by_role.return_value.and_.return_value.first
+                    button.is_disabled.return_value = True
+                    page.get_by_label.return_value.is_visible.return_value = False
+                    page.locator.side_effect = lambda selector: (
+                        Mock(first=link) if selector.startswith(('a[', 'span#backupLocation'))
+                        else Mock()
                     )
-                    self.assertTrue(all(call.kwargs['exact']
-                                        for call in page.get_by_role.call_args_list))
-                    page.locator.assert_any_call(
-                        'input[value="Create backup for cloud"]:visible, #submit:visible, '
-                        'input[type="submit"]:visible, button[type="submit"]:visible'
-                    )
-                    fallback.click.assert_called_once_with()
-                else:
-                    page.get_by_role.return_value.click.assert_called_once_with(timeout=5000)
-                    fallback.click.assert_not_called()
+                    with patch.object(self.atlas, '_open_backup_page'), \
+                            patch.object(self.atlas, '_check_backup_rate_limit'), \
+                            patch('playwright_backup.time.sleep'), \
+                            patch('playwright_backup.expect') as expect:
+                        if outcome != 'enabled':
+                            expect.return_value.to_be_enabled.side_effect = AssertionError('timed out')
+                        run_backup = getattr(self.atlas, f'_do_{product}_backup')
+                        if outcome == 'missing':
+                            with self.assertRaisesRegex(RuntimeError, 'disabled'):
+                                run_backup(page)
+                        else:
+                            self.assertEqual(
+                                run_backup(page),
+                                'https://tenant.atlassian.net' + link.get_attribute.return_value,
+                            )
 
-    def test_jira_backup_does_not_hide_unexpected_button_errors(self):
+                    expect.assert_called_once_with(button)
+                    expect.return_value.to_be_enabled.assert_called_once_with(timeout=120_000)
+                    if outcome == 'enabled':
+                        button.click.assert_called_once()
+                    else:
+                        button.click.assert_not_called()
+
+    def test_backup_button_uses_visible_fallback_and_surfaces_errors(self):
         page = Mock()
-        page.locator.return_value.first.is_visible.return_value = False
+        role_button = page.get_by_role.return_value.and_.return_value.first
+        role_button.wait_for.side_effect = playwright_backup.PlaywrightTimeoutError('not visible')
+        fallback = page.locator.return_value.and_.return_value.first
+        fallback.is_disabled.return_value = False
+
+        self.assertTrue(self.atlas._click_backup_button(page))
+        self.assertEqual(
+            [call.kwargs['name'] for call in page.get_by_role.call_args_list],
+            ['Create backup for cloud', 'Backup', 'Start backup', 'Export', 'Submit'],
+        )
+        self.assertTrue(all(call.kwargs['exact'] for call in page.get_by_role.call_args_list))
+        page.locator.assert_any_call(
+            'input[value="Create backup for cloud"]:visible, #submit:visible, '
+            'input[type="submit"]:visible, button[type="submit"]:visible'
+        )
+        fallback.click.assert_called_once_with(timeout=5_000)
+
+        fallback.click.side_effect = playwright_backup.PlaywrightError('page closed')
+        with self.assertRaisesRegex(playwright_backup.PlaywrightError, 'page closed'):
+            self.atlas._click_backup_button(page)
+
+    def test_rate_limit_returns_existing_link_even_if_already_downloaded(self):
+        for product in ('jira', 'confluence'):
+            with self.subTest(product=product):
+                page = Mock()
+                link = page.locator.return_value.first
+                link.is_visible.return_value = True
+                link.get_attribute.return_value = '/backup.zip'
+                page.get_by_label.return_value.is_visible.return_value = False
+                with patch.object(self.atlas, '_open_backup_page'), \
+                        patch.object(self.atlas, '_check_backup_rate_limit',
+                                     side_effect=RuntimeError('rate limited')), \
+                        patch.object(self.atlas, 'is_already_downloaded', return_value=True), \
+                        patch('playwright_backup.time.sleep'):
+                    self.assertEqual(
+                        getattr(self.atlas, f'_do_{product}_backup')(page),
+                        'https://tenant.atlassian.net/backup.zip',
+                    )
+                page.get_by_role.assert_not_called()
+
+    def test_jira_waits_for_new_link_after_click(self):
+        page = Mock()
+        link = page.locator.return_value.first
+        link.is_visible.return_value = True
+        link.get_attribute.side_effect = [
+            '/plugins/servlet/export/old.zip',
+            '/plugins/servlet/export/new.zip',
+        ]
         page.get_by_label.return_value.is_visible.return_value = False
-        page.get_by_role.return_value.click.side_effect = playwright_backup.PlaywrightError('page closed')
         with patch.object(self.atlas, '_open_backup_page'), \
                 patch.object(self.atlas, '_check_backup_rate_limit'), \
-                patch('playwright_backup.time.sleep'):
-            with self.assertRaisesRegex(playwright_backup.PlaywrightError, 'page closed'):
-                self.atlas._do_jira_backup(page)
+                patch.object(self.atlas, '_click_backup_button', return_value=True), \
+                patch('playwright_backup.time.sleep'), \
+                patch('playwright_backup.expect') as expect:
+            self.assertEqual(
+                self.atlas._do_jira_backup(page),
+                'https://tenant.atlassian.net/plugins/servlet/export/new.zip',
+            )
+        expect.assert_called_once_with(link)
+        expect.return_value.not_to_have_attribute.assert_called_once_with(
+            'href', '/plugins/servlet/export/old.zip', timeout=600_000,
+        )
 
 
 class HandleCompletedBackupTests(unittest.TestCase):

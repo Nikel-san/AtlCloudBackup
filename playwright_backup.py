@@ -33,13 +33,13 @@ The class reads these additional keys from *config*:
 import time
 import os
 import re
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from backup import Atlassian
 
 try:
     from playwright.sync_api import (
-        sync_playwright, Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError,
+        sync_playwright, expect, Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError,
     )
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
@@ -344,6 +344,47 @@ class PlaywrightAtlassian(Atlassian):
         auth_indicators = ["atlassian.com/login", "/login", "id.atlassian.com"]
         return any(ind in url_lower for ind in auth_indicators)
 
+    def _click_backup_button(self, page) -> bool:
+        """Click a visible backup button, or return False if it stays disabled."""
+        eligible = page.locator(
+            ':visible:not(header *):not(nav *):not([role="banner"] *):not([role="navigation"] *)'
+        )
+        for name in ("Create backup for cloud", "Backup", "Start backup", "Export", "Submit"):
+            button = page.get_by_role("button", name=name, exact=True).and_(eligible).first
+            try:
+                button.wait_for(state="visible", timeout=5_000)
+                break
+            except PlaywrightTimeoutError:
+                continue
+        else:
+            button = page.locator(
+                'input[value="Create backup for cloud"]:visible, #submit:visible, '
+                'input[type="submit"]:visible, button[type="submit"]:visible'
+            ).and_(eligible).first
+            button.wait_for(state="visible", timeout=5_000)
+
+        if button.is_disabled():
+            print("-> Backup button is disabled; waiting up to 120 seconds for it to become enabled.")
+            try:
+                expect(button).to_be_enabled(timeout=120_000)
+            except AssertionError:
+                if button.is_disabled():
+                    return False
+                raise
+        button.click(timeout=5_000)
+        return True
+
+    def _disabled_backup_link(self, page, selector: str) -> str:
+        """Return a visible existing backup link after the button remains disabled."""
+        link = page.locator(selector).first
+        if link.is_visible():
+            href = link.get_attribute("href")
+            if href:
+                url = urljoin(f"https://{self.config['HOST_URL']}/", href)
+                print(f"-> Backup button remained disabled; using existing backup: {url}")
+                return url
+        raise RuntimeError("Backup button remained disabled after 120 seconds and no existing backup link was found.")
+
     def _do_jira_backup(self, page) -> str:
         """Navigate to the Jira Cloud Export admin page, trigger backup, return URL."""
         host = self.config["HOST_URL"]
@@ -364,7 +405,7 @@ class PlaywrightAtlassian(Atlassian):
         # it both for CHECK_EXISTING_BACKUP and for rate-limit recovery below.
         pre_click_href: str = ""
         try:
-            pre_click_locator = page.locator('a[href*="/plugins/servlet/export/"]').first
+            pre_click_locator = page.locator('a[href*="/plugins/servlet/export/"]:visible').first
             if pre_click_locator.is_visible(timeout=10_000):
                 pre_click_href = pre_click_locator.get_attribute("href") or ""
                 if pre_click_href:
@@ -381,10 +422,8 @@ class PlaywrightAtlassian(Atlassian):
             # Page is already rate-limited – use the existing link if available.
             if pre_click_href:
                 full_href = pre_click_href if pre_click_href.startswith("http") else f"https://{host}{pre_click_href}"
-                if not self.is_already_downloaded(full_href):
-                    print(f"-> Found existing Jira backup not yet downloaded locally: {full_href}")
-                    print("-> Using existing backup instead of creating a new one.")
-                    return full_href
+                print(f"-> Using existing Jira backup instead of creating a new one: {full_href}")
+                return full_href
             # The Jira export page does not always render a visible download link
             # when rate-limited.  Fall back to the REST API to locate the last backup.
             api_url = self.get_existing_jira_backup()
@@ -417,28 +456,16 @@ class PlaywrightAtlassian(Atlassian):
             pass
 
         # ---- Click the export / backup button ----
-        for button_name in ("Create backup for cloud", "Backup", "Start backup", "Export", "Submit"):
-            try:
-                btn = page.get_by_role("button", name=button_name, exact=True)
-                btn.click(timeout=5000)
-                break
-            except PlaywrightTimeoutError:
-                continue
-        else:
-            page.locator(
-                'input[value="Create backup for cloud"]:visible, #submit:visible, '
-                'input[type="submit"]:visible, button[type="submit"]:visible'
-            ).first.click()
+        if not self._click_backup_button(page):
+            return self._disabled_backup_link(page, 'a[href*="/plugins/servlet/export/"]:visible')
 
         try:
             self._check_backup_rate_limit(page)
         except RuntimeError:
             if pre_click_href:
                 full_href = pre_click_href if pre_click_href.startswith("http") else f"https://{host}{pre_click_href}"
-                if not self.is_already_downloaded(full_href):
-                    print(f"-> Found existing Jira backup not yet downloaded locally: {full_href}")
-                    print("-> Using existing backup instead of creating a new one.")
-                    return full_href
+                print(f"-> Using existing Jira backup instead of creating a new one: {full_href}")
+                return full_href
             api_url = self.get_existing_jira_backup()
             if api_url:
                 print(f"-> Found existing Jira backup via REST API: {api_url}")
@@ -452,8 +479,10 @@ class PlaywrightAtlassian(Atlassian):
         # Use a specific selector for the export servlet to avoid matching unrelated
         # /plugins/servlet/* links (e.g. /plugins/servlet/webhooks) that appear on
         # the same page before the real backup download link is ready.
-        download_link = page.locator('a[href*="/plugins/servlet/export/"]').first
+        download_link = page.locator('a[href*="/plugins/servlet/export/"]:visible').first
         download_link.wait_for(state="visible", timeout=600_000)  # 10 min
+        if pre_click_href:
+            expect(download_link).not_to_have_attribute("href", pre_click_href, timeout=600_000)
         href = download_link.get_attribute("href")
         if not href.startswith("http"):
             href = f"https://{host}{href}"
@@ -492,7 +521,7 @@ class PlaywrightAtlassian(Atlassian):
         # we don't accidentally return the stale previous-backup URL.
         existing_href: str = ""
         try:
-            existing_locator = page.locator('span#backupLocation a[href]').first
+            existing_locator = page.locator('span#backupLocation a[href]:visible').first
             if existing_locator.is_visible(timeout=3_000):
                 existing_href = existing_locator.get_attribute("href") or ""
         except Exception:
@@ -506,10 +535,8 @@ class PlaywrightAtlassian(Atlassian):
         except RuntimeError:
             if existing_href:
                 full_existing_href = existing_href if existing_href.startswith("http") else f"https://{host}{existing_href}"
-                if not self.is_already_downloaded(full_existing_href):
-                    print(f"-> Found existing Confluence backup not yet downloaded locally: {full_existing_href}")
-                    print("-> Using existing backup instead of creating a new one.")
-                    return full_existing_href
+                print(f"-> Using existing Confluence backup instead of creating a new one: {full_existing_href}")
+                return full_existing_href
             raise
 
         # ---- Check for an existing backup we haven't downloaded yet ----
@@ -524,22 +551,17 @@ class PlaywrightAtlassian(Atlassian):
                 print("-> Skipping new backup creation and using existing backup.")
                 return full_existing_href
 
-        # ---- Click "Create backup for cloud" (id="submit") ----
-        try:
-            page.locator('#submit').click(timeout=15_000)
-        except Exception:
-            # Fallback: match by value attribute
-            page.locator('input[value="Create backup for cloud"]').click()
+        # ---- Click the export / backup button ----
+        if not self._click_backup_button(page):
+            return self._disabled_backup_link(page, 'span#backupLocation a[href]:visible')
 
         try:
             self._check_backup_rate_limit(page)
         except RuntimeError:
             if existing_href:
                 full_existing_href = existing_href if existing_href.startswith("http") else f"https://{host}{existing_href}"
-                if not self.is_already_downloaded(full_existing_href):
-                    print(f"-> Found existing Confluence backup not yet downloaded locally: {full_existing_href}")
-                    print("-> Using existing backup instead of creating a new one.")
-                    return full_existing_href
+                print(f"-> Using existing Confluence backup instead of creating a new one: {full_existing_href}")
+                return full_existing_href
             raise
 
         print("-> Backup process started, waiting for download link…")

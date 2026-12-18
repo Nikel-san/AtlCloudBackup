@@ -149,6 +149,10 @@ locations must also be excluded from Git and Docker build contexts. WebSudo
 password challenges on Jira and Confluence backup pages are handled automatically.
 Interactive challenges, CAPTCHA, and third-party SSO may still require intervention.
 
+If a backup button is disabled, Playwright waits up to 120 seconds for it to
+become enabled. If it remains disabled, the existing visible backup link is
+used if available; otherwise the backup fails.
+
 **Limitations:**
 
 | Limitation | Notes |
