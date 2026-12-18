@@ -299,6 +299,78 @@ class PlaywrightAuthenticationTests(unittest.TestCase):
                     )
                     check_rate_limit.assert_called_once_with(page)
 
+    def test_confluence_rate_limit_finds_existing_link_before_or_after_click(self):
+        for outcome in ('captured', 'late', 'disabled', 'missing'):
+            with self.subTest(outcome=outcome):
+                page = Mock()
+                link = Mock()
+                link.is_visible.side_effect = (
+                    [True] if outcome == 'captured'
+                    else [False, outcome != 'missing']
+                )
+                link.get_attribute.return_value = '/wiki/download/backup.zip'
+                page.locator.side_effect = lambda selector: (
+                    Mock(first=link) if selector == playwright_backup._CONFLUENCE_BACKUP_LINK_SELECTOR
+                    else Mock()
+                )
+                with patch.object(self.atlas, '_open_backup_page'), \
+                        patch.object(self.atlas, '_click_backup_button',
+                                     return_value=outcome != 'disabled'), \
+                        patch.object(self.atlas, '_check_backup_rate_limit',
+                                     side_effect=RuntimeError('rate limited')) as check_rate_limit:
+                    if outcome == 'missing':
+                        with self.assertRaisesRegex(
+                            RuntimeError,
+                            '^Backup rate limit reached and no previous backup link is available on the page\\.$',
+                        ):
+                            self.atlas._do_confluence_backup(page)
+                    else:
+                        self.assertEqual(
+                            self.atlas._do_confluence_backup(page),
+                            'https://tenant.atlassian.net/wiki/download/backup.zip',
+                        )
+                link.wait_for.assert_called_once_with(state='visible', timeout=10_000)
+                if outcome == 'disabled':
+                    check_rate_limit.assert_not_called()
+                else:
+                    check_rate_limit.assert_called_once_with(page)
+
+    def test_confluence_fallback_link_selectors_in_browser(self):
+        cases = (
+            ('<a href="/wiki/download/file">file</a>', '/wiki/download/file'),
+            ('<a href="/download/file">file</a>', '/download/file'),
+            ('<a href="/files/file.zip">file</a>', '/files/file.zip'),
+            ('<a href="/files/file">Download</a>', '/files/file'),
+            ('<div id="backupLocation"><a href="/files/file">file</a></div>', '/files/file'),
+            ('<span id="backupLocation"><a href="/files/file">file</a></span>', '/files/file'),
+        )
+        with playwright_backup.sync_playwright() as playwright:
+            try:
+                browser = playwright.chromium.launch(headless=True)
+            except playwright_backup.PlaywrightError:
+                try:
+                    browser = playwright.chromium.launch(channel='chrome', headless=True)
+                except playwright_backup.PlaywrightError:
+                    self.skipTest('No Playwright Chromium or Chrome browser is available')
+            try:
+                page = browser.new_page()
+                for html, href in cases:
+                    for clicked in (True, False):
+                        with self.subTest(html=html, clicked=clicked):
+                            page.set_content(
+                                '<a href="/download/hidden" style="display:none">hidden</a>' + html
+                            )
+                            with patch.object(self.atlas, '_open_backup_page'), \
+                                    patch.object(self.atlas, '_click_backup_button', return_value=clicked), \
+                                    patch.object(self.atlas, '_check_backup_rate_limit',
+                                                 side_effect=RuntimeError('rate limited')):
+                                self.assertEqual(
+                                    self.atlas._do_confluence_backup(page),
+                                    'https://tenant.atlassian.net' + href,
+                                )
+            finally:
+                browser.close()
+
     def test_jira_waits_for_new_link_after_click(self):
         page = Mock()
         link = page.locator.return_value.first

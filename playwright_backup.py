@@ -64,6 +64,12 @@ _CONFLUENCE_BACKUP_LINK_TIMEOUT: int = 3600  # 10 minutes
 # Seconds between polling attempts when waiting for a new backup link.
 _CONFLUENCE_BACKUP_POLL_INTERVAL: int = 5
 
+_CONFLUENCE_BACKUP_LINK_SELECTOR = (
+    'span#backupLocation a[href]:visible, #backupLocation a[href]:visible, '
+    'a[href*="/wiki/download/"]:visible, a[href*="/download/"]:visible, '
+    'a[href$=".zip"]:visible, a[href]:has-text("Download"):visible'
+)
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -501,10 +507,11 @@ class PlaywrightAtlassian(Atlassian):
         # we don't accidentally return the stale previous-backup URL.
         existing_href: str = ""
         try:
-            existing_locator = page.locator('span#backupLocation a[href]:visible').first
-            if existing_locator.is_visible(timeout=3_000):
+            existing_locator = page.locator(_CONFLUENCE_BACKUP_LINK_SELECTOR).first
+            existing_locator.wait_for(state="visible", timeout=10_000)
+            if existing_locator.is_visible():
                 existing_href = existing_locator.get_attribute("href") or ""
-        except Exception:
+        except PlaywrightTimeoutError:
             pass
 
         # ---- Check for an existing backup we haven't downloaded yet ----
@@ -521,16 +528,22 @@ class PlaywrightAtlassian(Atlassian):
 
         # ---- Click the export / backup button ----
         if not self._click_backup_button(page):
-            return self._disabled_backup_link(page, 'span#backupLocation a[href]:visible')
+            return self._disabled_backup_link(page, _CONFLUENCE_BACKUP_LINK_SELECTOR)
 
         try:
             self._check_backup_rate_limit(page)
-        except RuntimeError:
+        except RuntimeError as exc:
+            if not existing_href:
+                existing_locator = page.locator(_CONFLUENCE_BACKUP_LINK_SELECTOR).first
+                if existing_locator.is_visible():
+                    existing_href = existing_locator.get_attribute("href") or ""
             if existing_href:
-                full_existing_href = existing_href if existing_href.startswith("http") else f"https://{host}{existing_href}"
-                print(f"-> Using existing Confluence backup instead of creating a new one: {full_existing_href}")
+                full_existing_href = urljoin(f"https://{host}/", existing_href)
+                print(f"-> Confluence is rate-limited; using existing backup: {full_existing_href}")
                 return full_existing_href
-            raise
+            raise RuntimeError(
+                "Backup rate limit reached and no previous backup link is available on the page."
+            ) from exc
 
         print("-> Backup process started, waiting for download link…")
 
