@@ -417,16 +417,18 @@ class PlaywrightAtlassian(Atlassian):
             pass
 
         # ---- Click the export / backup button ----
-        for button_name in ("Backup", "Start backup", "Export", "Submit"):
+        for button_name in ("Create backup for cloud", "Backup", "Start backup", "Export", "Submit"):
             try:
-                btn = page.get_by_role("button", name=button_name)
-                btn.click()
+                btn = page.get_by_role("button", name=button_name, exact=True)
+                btn.click(timeout=5000)
                 break
-            except Exception:
+            except PlaywrightTimeoutError:
                 continue
         else:
-            # Fallback: first submit button on the page
-            page.locator('input[type="submit"], button[type="submit"]').first.click()
+            page.locator(
+                'input[value="Create backup for cloud"]:visible, #submit:visible, '
+                'input[type="submit"]:visible, button[type="submit"]:visible'
+            ).first.click()
 
         try:
             self._check_backup_rate_limit(page)

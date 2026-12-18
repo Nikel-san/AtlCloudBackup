@@ -209,6 +209,60 @@ class PlaywrightAuthenticationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'USER_PASSWORD'):
             playwright_backup.PlaywrightAtlassian(dict(self.config, USER_PASSWORD=''))
 
+    def test_jira_backup_clicks_exact_cloud_label_or_visible_fallback(self):
+        for use_fallback in (False, True):
+            with self.subTest(use_fallback=use_fallback):
+                page = Mock()
+                download = Mock()
+                download.is_visible.return_value = False
+                download.get_attribute.return_value = '/plugins/servlet/export/download'
+                fallback = Mock()
+                page.locator.side_effect = lambda selector: Mock(
+                    first=download if selector.startswith('a[') else fallback
+                )
+                page.get_by_label.return_value.is_visible.return_value = False
+                if use_fallback:
+                    page.get_by_role.return_value.click.side_effect = (
+                        playwright_backup.PlaywrightTimeoutError('timed out')
+                    )
+
+                with patch.object(self.atlas, '_open_backup_page'), \
+                        patch.object(self.atlas, '_check_backup_rate_limit'), \
+                        patch('playwright_backup.time.sleep'):
+                    self.atlas._do_jira_backup(page)
+
+                first_call = page.get_by_role.call_args_list[0]
+                self.assertEqual(first_call.args, ('button',))
+                self.assertEqual(first_call.kwargs, {
+                    'name': 'Create backup for cloud', 'exact': True,
+                })
+                if use_fallback:
+                    self.assertEqual(
+                        [call.kwargs['name'] for call in page.get_by_role.call_args_list],
+                        ['Create backup for cloud', 'Backup', 'Start backup', 'Export', 'Submit'],
+                    )
+                    self.assertTrue(all(call.kwargs['exact']
+                                        for call in page.get_by_role.call_args_list))
+                    page.locator.assert_any_call(
+                        'input[value="Create backup for cloud"]:visible, #submit:visible, '
+                        'input[type="submit"]:visible, button[type="submit"]:visible'
+                    )
+                    fallback.click.assert_called_once_with()
+                else:
+                    page.get_by_role.return_value.click.assert_called_once_with(timeout=5000)
+                    fallback.click.assert_not_called()
+
+    def test_jira_backup_does_not_hide_unexpected_button_errors(self):
+        page = Mock()
+        page.locator.return_value.first.is_visible.return_value = False
+        page.get_by_label.return_value.is_visible.return_value = False
+        page.get_by_role.return_value.click.side_effect = playwright_backup.PlaywrightError('page closed')
+        with patch.object(self.atlas, '_open_backup_page'), \
+                patch.object(self.atlas, '_check_backup_rate_limit'), \
+                patch('playwright_backup.time.sleep'):
+            with self.assertRaisesRegex(playwright_backup.PlaywrightError, 'page closed'):
+                self.atlas._do_jira_backup(page)
+
 
 class HandleCompletedBackupTests(unittest.TestCase):
     def test_runs_post_backup_command_after_successful_backup(self):
