@@ -413,26 +413,6 @@ class PlaywrightAtlassian(Atlassian):
         except Exception:
             pass
 
-        # ---- Pre-click: check for a rate-limit message already on the page ----
-        # Atlassian shows the rate-limit banner as soon as the export page loads
-        # when a recent backup already exists; we must handle it before clicking.
-        try:
-            self._check_backup_rate_limit(page, wait_ms=0)
-        except RuntimeError:
-            # Page is already rate-limited – use the existing link if available.
-            if pre_click_href:
-                full_href = pre_click_href if pre_click_href.startswith("http") else f"https://{host}{pre_click_href}"
-                print(f"-> Using existing Jira backup instead of creating a new one: {full_href}")
-                return full_href
-            # The Jira export page does not always render a visible download link
-            # when rate-limited.  Fall back to the REST API to locate the last backup.
-            api_url = self.get_existing_jira_backup()
-            if api_url:
-                print(f"-> Found existing Jira backup via REST API: {api_url}")
-                print("-> Using existing backup instead of creating a new one.")
-                return api_url
-            raise
-
         # ---- Check for an existing backup we haven't downloaded yet ----
         # If CHECK_EXISTING_BACKUP is enabled and there is already a download link
         # on the page pointing to a backup UUID we don't have locally, return that
@@ -527,18 +507,6 @@ class PlaywrightAtlassian(Atlassian):
         except Exception:
             pass
 
-        # ---- Pre-click: check for a rate-limit message already on the page ----
-        # Atlassian shows the rate-limit banner on page load when a recent backup
-        # exists; handle it here so we don't needlessly click the button.
-        try:
-            self._check_backup_rate_limit(page, wait_ms=0)
-        except RuntimeError:
-            if existing_href:
-                full_existing_href = existing_href if existing_href.startswith("http") else f"https://{host}{existing_href}"
-                print(f"-> Using existing Confluence backup instead of creating a new one: {full_existing_href}")
-                return full_existing_href
-            raise
-
         # ---- Check for an existing backup we haven't downloaded yet ----
         # If CHECK_EXISTING_BACKUP is enabled and the page already shows a download
         # link pointing to a backup UUID we don't have locally, return that URL
@@ -602,10 +570,8 @@ class PlaywrightAtlassian(Atlassian):
     def _check_backup_rate_limit(self, page, wait_ms: int = 3_000) -> None:
         """Detect and surface the Atlassian backup-frequency rate-limit message.
 
-        Can be called either immediately after page load (pass ``wait_ms=0``) to
-        detect a rate-limit banner that Atlassian renders without any user action,
-        or after a backup button is clicked (default ``wait_ms=3000``) to give the
-        page time to render the banner.
+        Called after the backup button is clicked; ``wait_ms`` gives the page
+        time to render a rate-limit banner.
 
         The message looks like::
 

@@ -228,7 +228,7 @@ class PlaywrightAuthenticationTests(unittest.TestCase):
                         else Mock()
                     )
                     with patch.object(self.atlas, '_open_backup_page'), \
-                            patch.object(self.atlas, '_check_backup_rate_limit'), \
+                            patch.object(self.atlas, '_check_backup_rate_limit') as check_rate_limit, \
                             patch('playwright_backup.time.sleep'), \
                             patch('playwright_backup.expect') as expect:
                         if outcome != 'enabled':
@@ -247,8 +247,10 @@ class PlaywrightAuthenticationTests(unittest.TestCase):
                     expect.return_value.to_be_enabled.assert_called_once_with(timeout=120_000)
                     if outcome == 'enabled':
                         button.click.assert_called_once()
+                        check_rate_limit.assert_called_once_with(page)
                     else:
                         button.click.assert_not_called()
+                        check_rate_limit.assert_not_called()
 
     def test_backup_button_uses_visible_fallback_and_surfaces_errors(self):
         page = Mock()
@@ -273,7 +275,7 @@ class PlaywrightAuthenticationTests(unittest.TestCase):
         with self.assertRaisesRegex(playwright_backup.PlaywrightError, 'page closed'):
             self.atlas._click_backup_button(page)
 
-    def test_rate_limit_returns_existing_link_even_if_already_downloaded(self):
+    def test_rate_limit_is_checked_only_after_click_and_returns_existing_link(self):
         for product in ('jira', 'confluence'):
             with self.subTest(product=product):
                 page = Mock()
@@ -282,15 +284,20 @@ class PlaywrightAuthenticationTests(unittest.TestCase):
                 link.get_attribute.return_value = '/backup.zip'
                 page.get_by_label.return_value.is_visible.return_value = False
                 with patch.object(self.atlas, '_open_backup_page'), \
-                        patch.object(self.atlas, '_check_backup_rate_limit',
-                                     side_effect=RuntimeError('rate limited')), \
+                        patch.object(self.atlas, '_click_backup_button', return_value=True) as click, \
+                        patch.object(self.atlas, '_check_backup_rate_limit') as check_rate_limit, \
                         patch.object(self.atlas, 'is_already_downloaded', return_value=True), \
                         patch('playwright_backup.time.sleep'):
+                    def check_after_click(checked_page):
+                        click.assert_called_once_with(checked_page)
+                        raise RuntimeError('rate limited')
+
+                    check_rate_limit.side_effect = check_after_click
                     self.assertEqual(
                         getattr(self.atlas, f'_do_{product}_backup')(page),
                         'https://tenant.atlassian.net/backup.zip',
                     )
-                page.get_by_role.assert_not_called()
+                    check_rate_limit.assert_called_once_with(page)
 
     def test_jira_waits_for_new_link_after_click(self):
         page = Mock()
